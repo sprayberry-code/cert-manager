@@ -1,0 +1,155 @@
+name: Verify the SAN dedupe fix on v1.22.0-beta.0
+
+# A throwaway check of cert-manager v1.22.0-beta.0 in kind: an Ingress whose hosts and
+# annotations repeat each other, on a fresh install of the beta and across an upgrade from v1.21.3.
+# This branch holds only this file.
+
+on:
+  push:
+    branches: [verify/v1.22.0-beta.0]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  verify:
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        scenario: [fresh-beta, upgrade-from-1.21.3]
+    env:
+      OLD: v1.21.3
+      NEW: v1.22.0-beta.0
+      CHART: oci://quay.io/jetstack/charts/cert-manager
+    steps:
+      - name: Cluster
+        run: |
+          set -euo pipefail
+          kind version
+          kind create cluster --wait 120s
+          kubectl version
+          helm version --short
+
+      - name: Fixtures
+        run: |
+          set -euo pipefail
+          cat > issuer.yaml <<'EOF'
+          apiVersion: cert-manager.io/v1
+          kind: ClusterIssuer
+          metadata:
+            name: selfsigned
+          spec:
+            selfSigned: {}
+          EOF
+          cat > ingress.yaml <<'EOF'
+          apiVersion: networking.k8s.io/v1
+          kind: Ingress
+          metadata:
+            name: dup
+            namespace: default
+            annotations:
+              cert-manager.io/cluster-issuer: selfsigned
+              cert-manager.io/alt-names: "example.com,www.example.com,example.com"
+              cert-manager.io/ip-sans: "192.0.2.1,192.0.2.1,2001:db8::1,2001:0db8:0000:0000:0000:0000:0000:0001"
+              cert-manager.io/email-sans: "a@example.com,a@example.com"
+          spec:
+            tls:
+              - hosts: [example.com]
+                secretName: dup-tls
+            rules:
+              - host: example.com
+                http:
+                  paths:
+                    - path: /
+                      pathType: Prefix
+                      backend:
+                        service:
+                          name: nothing
+                          port:
+                            number: 80
+          EOF
+          cat > show.sh <<'EOF'
+          #!/usr/bin/env bash
+          # Prints the Certificate's SAN fields and the SANs of the issued certificate.
+          set -euo pipefail
+          label=$1
+          echo "### $label"
+          echo '```'
+          echo "controller image: $(kubectl -n cert-manager get deploy cert-manager -o jsonpath='{.spec.template.spec.containers[0].image}')"
+          kubectl -n default get certificate dup-tls -o json \
+            | jq -c '{generation: .metadata.generation, revision: .status.revision, dnsNames: .spec.dnsNames, ipAddresses: .spec.ipAddresses, emailAddresses: .spec.emailAddresses}'
+          echo "issued certificate:"
+          kubectl -n default get secret dup-tls -o jsonpath='{.data.tls\.crt}' | base64 -d \
+            | openssl x509 -noout -ext subjectAltName | sed 's/^/  /'
+          echo '```'
+          EOF
+          chmod +x show.sh
+
+      - name: Install
+        run: |
+          set -euo pipefail
+          version=$NEW
+          if [ "${{ matrix.scenario }}" = "upgrade-from-1.21.3" ]; then version=$OLD; fi
+          helm install cert-manager "$CHART" --version "$version" --namespace cert-manager --create-namespace --set crds.enabled=true --wait --timeout 5m
+          kubectl apply -f issuer.yaml
+          kubectl wait --for=condition=Ready clusterissuer/selfsigned --timeout=120s
+          kubectl apply -f ingress.yaml
+          for i in $(seq 1 60); do kubectl -n default get certificate dup-tls >/dev/null 2>&1 && break; sleep 2; done
+          kubectl -n default wait --for=condition=Ready certificate/dup-tls --timeout=180s
+          ./show.sh "$version, Certificate created by the Ingress shim" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Upgrade to the beta
+        if: matrix.scenario == 'upgrade-from-1.21.3'
+        run: |
+          set -euo pipefail
+          # Before the upgrade the bug must show, or this run proves nothing about the fix.
+          before=$(kubectl -n default get certificate dup-tls -o json | jq -c '.spec.dnsNames')
+          echo "before the upgrade: dnsNames=$before"
+          if [ "$(jq 'length == (unique | length)' <<< "$before")" = "true" ]; then
+            echo "::error::$OLD produced no duplicate DNS names, so this run says nothing about the fix: $before"
+            exit 1
+          fi
+          helm upgrade cert-manager "$CHART" --version "$NEW" --namespace cert-manager --set crds.enabled=true --wait --timeout 5m
+          for i in $(seq 1 90); do
+            now=$(kubectl -n default get certificate dup-tls -o json | jq -c '.spec.dnsNames')
+            [ "$now" != "$before" ] && break
+            sleep 2
+          done
+          kubectl -n default wait --for=condition=Ready certificate/dup-tls --timeout=180s
+          # Let a re-issuance that the update triggers finish before the certificate is read.
+          sleep 20
+          kubectl -n default wait --for=condition=Ready certificate/dup-tls --timeout=180s
+          ./show.sh "$NEW after the upgrade, the same Certificate" | tee -a "$GITHUB_STEP_SUMMARY"
+
+      - name: Check
+        run: |
+          set -euo pipefail
+          spec=$(kubectl -n default get certificate dup-tls -o json | jq -c '{dnsNames: .spec.dnsNames, ipAddresses: .spec.ipAddresses, emailAddresses: .spec.emailAddresses}')
+          echo "spec: $spec"
+          dns=$(jq -c '.dnsNames' <<< "$spec")
+          ips=$(jq -c '.ipAddresses' <<< "$spec")
+          mails=$(jq -c '.emailAddresses' <<< "$spec")
+          fail=0
+          [ "$dns" = '["example.com","www.example.com"]' ] || { echo "::error::dnsNames: $dns"; fail=1; }
+          if [ "${{ matrix.scenario }}" = "fresh-beta" ]; then
+            [ "$ips" = '["192.0.2.1","2001:db8::1"]' ] || { echo "::error::ipAddresses: $ips"; fail=1; }
+            [ "$mails" = '["a@example.com"]' ] || { echo "::error::emailAddresses: $mails"; fail=1; }
+          else
+            # The release note: an existing Certificate is updated for duplicate DNS names; the
+            # other fields are written with it. Reported, not asserted.
+            echo "after upgrade: ipAddresses=$ips emailAddresses=$mails"
+          fi
+          sans=$(kubectl -n default get secret dup-tls -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -ext subjectAltName | tail -n +2)
+          echo "issued SANs: $sans"
+          n=$(grep -o 'DNS:example.com\b' <<< "$sans" | wc -l)
+          [ "$n" -eq 1 ] || { echo "::error::the issued certificate lists DNS:example.com $n times"; fail=1; }
+          exit "$fail"
+
+      - name: Controller log lines about the Certificate
+        if: always()
+        run: |
+          kubectl -n cert-manager logs deploy/cert-manager --tail=400 | grep -i -E 'dup-tls|ingress-shim' | tail -40 || true
+          kubectl -n default get certificate,certificaterequest -o wide || true
