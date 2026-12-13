@@ -70,19 +70,45 @@ jobs:
                           name: nothing
                           port:
                             number: 80
+          ---
+          apiVersion: networking.k8s.io/v1
+          kind: Ingress
+          metadata:
+            name: dup-ip
+            namespace: default
+            annotations:
+              cert-manager.io/cluster-issuer: selfsigned
+              cert-manager.io/ip-sans: "192.0.2.1,192.0.2.1,2001:db8::1,2001:0db8:0000:0000:0000:0000:0000:0001"
+              cert-manager.io/email-sans: "a@example.com,a@example.com"
+          spec:
+            tls:
+              - hosts: [example.net]
+                secretName: dup-ip-tls
+            rules:
+              - host: example.net
+                http:
+                  paths:
+                    - path: /
+                      pathType: Prefix
+                      backend:
+                        service:
+                          name: nothing
+                          port:
+                            number: 80
           EOF
           cat > show.sh <<'EOF'
           #!/usr/bin/env bash
           # Prints the Certificate's SAN fields and the SANs of the issued certificate.
           set -euo pipefail
           label=$1
-          echo "### $label"
+          name=$2
+          echo "### $label: $name"
           echo '```'
           echo "controller image: $(kubectl -n cert-manager get deploy cert-manager -o jsonpath='{.spec.template.spec.containers[0].image}')"
-          kubectl -n default get certificate dup-tls -o json \
+          kubectl -n default get certificate "$name" -o json \
             | jq -c '{generation: .metadata.generation, revision: .status.revision, dnsNames: .spec.dnsNames, ipAddresses: .spec.ipAddresses, emailAddresses: .spec.emailAddresses}'
           echo "issued certificate:"
-          kubectl -n default get secret dup-tls -o jsonpath='{.data.tls\.crt}' | base64 -d \
+          kubectl -n default get secret "$name" -o jsonpath='{.data.tls\.crt}' | base64 -d \
             | openssl x509 -noout -ext subjectAltName | sed 's/^/  /'
           echo '```'
           EOF
@@ -97,9 +123,10 @@ jobs:
           kubectl apply -f issuer.yaml
           kubectl wait --for=condition=Ready clusterissuer/selfsigned --timeout=120s
           kubectl apply -f ingress.yaml
-          for i in $(seq 1 60); do kubectl -n default get certificate dup-tls >/dev/null 2>&1 && break; sleep 2; done
-          kubectl -n default wait --for=condition=Ready certificate/dup-tls --timeout=180s
-          ./show.sh "$version, Certificate created by the Ingress shim" | tee -a "$GITHUB_STEP_SUMMARY"
+          for i in $(seq 1 60); do kubectl -n default get certificate dup-tls dup-ip-tls >/dev/null 2>&1 && break; sleep 2; done
+          kubectl -n default wait --for=condition=Ready certificate/dup-tls certificate/dup-ip-tls --timeout=180s
+          ./show.sh "$version, Certificate created by the Ingress shim" dup-tls | tee -a "$GITHUB_STEP_SUMMARY"
+          ./show.sh "$version, Certificate created by the Ingress shim" dup-ip-tls | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Upgrade to the beta
         if: matrix.scenario == 'upgrade-from-1.21.3'
@@ -121,8 +148,9 @@ jobs:
           kubectl -n default wait --for=condition=Ready certificate/dup-tls --timeout=180s
           # Let a re-issuance that the update triggers finish before the certificate is read.
           sleep 20
-          kubectl -n default wait --for=condition=Ready certificate/dup-tls --timeout=180s
-          ./show.sh "$NEW after the upgrade, the same Certificate" | tee -a "$GITHUB_STEP_SUMMARY"
+          kubectl -n default wait --for=condition=Ready certificate/dup-tls certificate/dup-ip-tls --timeout=180s
+          ./show.sh "$NEW after the upgrade, the same Certificate" dup-tls | tee -a "$GITHUB_STEP_SUMMARY"
+          ./show.sh "$NEW after the upgrade, the same Certificate" dup-ip-tls | tee -a "$GITHUB_STEP_SUMMARY"
 
       - name: Check
         run: |
@@ -141,6 +169,12 @@ jobs:
             # The release note: an existing Certificate is updated for duplicate DNS names; the
             # other fields are written with it. Reported, not asserted.
             echo "after upgrade: ipAddresses=$ips emailAddresses=$mails"
+          fi
+          ipspec=$(kubectl -n default get certificate dup-ip-tls -o json | jq -c '{generation: .metadata.generation, revision: .status.revision, dnsNames: .spec.dnsNames, ipAddresses: .spec.ipAddresses, emailAddresses: .spec.emailAddresses}')
+          echo "dup-ip-tls: $ipspec"
+          if [ "${{ matrix.scenario }}" = "fresh-beta" ]; then
+            [ "$(jq -c '.ipAddresses' <<< "$ipspec")" = '["192.0.2.1","2001:db8::1"]' ] || { echo "::error::dup-ip-tls ipAddresses"; fail=1; }
+            [ "$(jq -c '.emailAddresses' <<< "$ipspec")" = '["a@example.com"]' ] || { echo "::error::dup-ip-tls emailAddresses"; fail=1; }
           fi
           sans=$(kubectl -n default get secret dup-tls -o jsonpath='{.data.tls\.crt}' | base64 -d | openssl x509 -noout -ext subjectAltName | tail -n +2)
           echo "issued SANs: $sans"
